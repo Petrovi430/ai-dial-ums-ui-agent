@@ -27,58 +27,98 @@ class ConversationManager:
 
     async def create_conversation(self, title: str) -> dict:
         """Create a new conversation"""
-        #TODO:
-        # 1. Create conversation id `str(uuid.uuid4())`
-        # 2. Create current datatime `datetime.now(UTC).isoformat()`
-        # 3. Create `conversation` dict with:
-        #       - "id": conversation_id
-        #       - "title": title
-        #       - "messages": []
-        #       - "created_at": created datatime from 2nd point
-        #       - "updated_at": created datatime from 2nd point
-        # 4. Set conversation in redis (`set` is async, don't forget to await) with:
-        #       - f"{CONVERSATION_PREFIX}{conversation_id}"
-        #       - json.dumps(conversation)
-        # 5. Add conversation in redis (`zadd` is async, don't forget to await) with:
-        #       - CONVERSATION_LIST_KEY
-        #       - {conversation_id: datetime.now(UTC).timestamp()}
+        # 1. Create conversation id
+        conversation_id = str(uuid.uuid4())
+
+        # 2. Create current datetime
+        current_time = datetime.now(UTC).isoformat()
+
+        # 3. Create conversation dict
+        conversation = {
+            "id": conversation_id,
+            "title": title,
+            "messages": [],
+            "created_at": current_time,
+            "updated_at": current_time
+        }
+
+        # 4. Set conversation in redis
+        await self.redis.set(
+            f"{CONVERSATION_PREFIX}{conversation_id}",
+            json.dumps(conversation)
+        )
+
+        # 5. Add conversation to sorted set
+        await self.redis.zadd(
+            CONVERSATION_LIST_KEY,
+            {conversation_id: datetime.now(UTC).timestamp()}
+        )
+
         # 6. Log the conversation info
+        logger.info(f"Created conversation {conversation_id} with title '{title}'")
+
         # 7. Return conversation
-        raise NotImplementedError()
+        return conversation
 
     async def list_conversations(self) -> list[dict]:
         """List all conversations sorted by last update time"""
-        #TODO:
-        # 1. Get `conversation_ids` with `await self.redis.zrevrange(CONVERSATION_LIST_KEY, 0, -1)`
-        # 2. Create empty list as `conversations`
-        # 3. Iterate through `conversation_ids` and:
-        #       - get conversation from redis, use CONVERSATION_PREFIX before conversation_id (don't forget to await, it is async)
-        #       - if conversation is present then:
-        #           - load it with json (json.loads)
-        #           - add to `conversations` list a dict with:
-        #               - id": conv["id"]
-        #               - "title": conv["title"]
-        #               - "created_at": conv["created_at"]
-        #               - "updated_at": conv["updated_at"]
-        #               - "message_count": len(conv["messages"])
-        # 4. return conversations
-        raise NotImplementedError()
+        # 1. Get conversation_ids
+        conversation_ids = await self.redis.zrevrange(CONVERSATION_LIST_KEY, 0, -1)
+
+        # 2. Create empty list as conversations
+        conversations = []
+
+        # 3. Iterate through conversation_ids
+        for conversation_id in conversation_ids:
+            # Get conversation from redis
+            conversation_data = await self.redis.get(f"{CONVERSATION_PREFIX}{conversation_id}")
+
+            # If conversation is present
+            if conversation_data:
+                # Load it with json
+                conv = json.loads(conversation_data)
+
+                # Add to conversations list
+                conversations.append({
+                    "id": conv["id"],
+                    "title": conv["title"],
+                    "created_at": conv["created_at"],
+                    "updated_at": conv["updated_at"],
+                    "message_count": len(conv["messages"])
+                })
+
+        # 4. Return conversations
+        return conversations
 
     async def get_conversation(self, conversation_id: str) -> Optional[dict]:
         """Get a specific conversation"""
-        #TODO:
-        # 1. Get conversation from redis, use CONVERSATION_PREFIX before conversation_id (don't forget to await, it is async)
+        # 1. Get conversation from redis
+        conversation_data = await self.redis.get(f"{CONVERSATION_PREFIX}{conversation_id}")
+
         # 2. If nothing found then return None
-        # 3. Load it with json (json.loads)
-        # 4. return conversation
-        raise NotImplementedError()
+        if not conversation_data:
+            return None
+
+        # 3. Load it with json
+        conversation = json.loads(conversation_data)
+
+        # 4. Return conversation
+        return conversation
 
     async def delete_conversation(self, conversation_id: str) -> bool:
         """Delete a conversation"""
-        #TODO:
-        # 1. Call delete conversation in redis, use CONVERSATION_PREFIX before conversation_id (don't forget to await, it is async)
-        # 2. Id nothing was deleted then return False, otherwise True
-        raise NotImplementedError()
+        # 1. Call delete conversation in redis
+        deleted_count = await self.redis.delete(f"{CONVERSATION_PREFIX}{conversation_id}")
+
+        # Also remove from sorted set
+        await self.redis.zrem(CONVERSATION_LIST_KEY, conversation_id)
+
+        # 2. If nothing was deleted then return False, otherwise True
+        if deleted_count == 0:
+            return False
+
+        logger.info(f"Deleted conversation {conversation_id}")
+        return True
 
     async def chat(
             self,
@@ -90,16 +130,32 @@ class ConversationManager:
         Process chat messages and return AI response.
         Automatically saves conversation state.
         """
-        #TODO:
         # 1. Log request
-        # 2. Get conversation (use method `get_conversation`)
-        # 3. Raise an error that no conversation foud if conversation is not present
-        # 4. Get `messages` from conversation, iterate through them and create array with `Message(**msg_data)`
-        # 5. If `messages` array is empty it means that it is beginning of the conversation. Add system prompt as 1st message
-        # 6. Agge `user_message` to `messages` array
-        # 7. If `stream` is true then call `_stream_chat` (without await!), otherwise call `_non_stream_chat` (with await) and return it
-        raise NotImplementedError()
+        logger.info(f"Processing chat request for conversation {conversation_id}, stream={stream}")
 
+        # 2. Get conversation
+        conversation = await self.get_conversation(conversation_id)
+
+        # 3. Raise an error if conversation not found
+        if not conversation:
+            raise ValueError(f"Conversation {conversation_id} not found")
+
+        # 4. Get messages from conversation and create Message objects
+        messages = [Message(**msg_data) for msg_data in conversation["messages"]]
+
+        # 5. If messages array is empty, add system prompt as 1st message
+        if not messages:
+            system_message = Message(role=Role.SYSTEM, content=SYSTEM_PROMPT)
+            messages.append(system_message)
+
+        # 6. Add user_message to messages array
+        messages.append(user_message)
+
+        # 7. If stream is true then call _stream_chat, otherwise call _non_stream_chat
+        if stream:
+            return self._stream_chat(conversation_id, messages)
+        else:
+            return await self._non_stream_chat(conversation_id, messages)
 
     async def _stream_chat(
             self,
@@ -107,13 +163,15 @@ class ConversationManager:
             messages: list[Message],
     ) -> AsyncGenerator[str, None]:
         """Handle streaming chat with automatic saving"""
-        #TODO:
-        # 1. Send conversation_id first: `yield f"data: {json.dumps({'conversation_id': conversation_id})}\n\n"`
-        # 2. Stream the response - full_messages will be modified by dial_client:
-        #       `async for chunk in self.dial_client.stream_response(messages):
-        #           yield chunk`
-        # 3. Save conversation (`_save_conversation_messages` method, don't forget to await)
-        raise NotImplementedError()
+        # 1. Send conversation_id first
+        yield f"data: {json.dumps({'conversation_id': conversation_id})}\n\n"
+
+        # 2. Stream the response - messages will be modified by dial_client
+        async for chunk in self.dial_client.stream_response(messages):
+            yield chunk
+
+        # 3. Save conversation
+        await self._save_conversation_messages(conversation_id, messages)
 
     async def _non_stream_chat(
             self,
@@ -121,13 +179,17 @@ class ConversationManager:
             messages: list[Message],
     ) -> dict:
         """Handle non-streaming chat"""
-        #TODO:
-        # 1. Call `await self.dial_client.response(messages)`
-        # 2. Save conversation (`_save_conversation_messages` method, don't forget to await)
-        # 3. Return dict with:
-        #       - "content": ai_message.content or ''
-        #       - "conversation_id": conversation_id
-        raise NotImplementedError()
+        # 1. Call dial_client.response
+        ai_message = await self.dial_client.response(messages)
+
+        # 2. Save conversation
+        await self._save_conversation_messages(conversation_id, messages)
+
+        # 3. Return dict
+        return {
+            "content": ai_message.content or '',
+            "conversation_id": conversation_id
+        }
 
     async def _save_conversation_messages(
             self,
@@ -135,22 +197,34 @@ class ConversationManager:
             messages: list[Message]
     ):
         """Save or update conversation messages"""
-        #TODO:
-        # 1. Get conversation from redis, use CONVERSATION_PREFIX before conversation_id (don't forget to await, it is async)
-        # 2. Load it with json (json.loads) as `conversation`
-        # 3. Create list with messages dits (use `model_dump` method) and it set `conversation` 'messages'
-        # 4. Update `updated_at` time with `datetime.now(UTC).isoformat()` in `conversation`
-        # 5. Save it with `_save_conversation` method
-        raise NotImplementedError()
+        # 1. Get conversation from redis
+        conversation_data = await self.redis.get(f"{CONVERSATION_PREFIX}{conversation_id}")
+
+        # 2. Load it with json as conversation
+        conversation = json.loads(conversation_data)
+
+        # 3. Create list with messages dicts and set conversation 'messages'
+        conversation["messages"] = [msg.model_dump() for msg in messages]
+
+        # 4. Update updated_at time
+        conversation["updated_at"] = datetime.now(UTC).isoformat()
+
+        # 5. Save it with _save_conversation method
+        await self._save_conversation(conversation)
 
     async def _save_conversation(self, conversation: dict):
         """Internal method to persist conversation to Redis"""
-        #TODO:
         # 1. Get conversation id
-        # 2. Call redis set with:
-        #       - f"{CONVERSATION_PREFIX}{conversation_id}"
-        #       - json.dumps(conversation)
-        # 3. Call redis zadd with:
-        #       - CONVERSATION_LIST_KEY
-        #       - {conversation_id: datetime.now(UTC).timestamp()}
-        raise NotImplementedError()
+        conversation_id = conversation["id"]
+
+        # 2. Call redis set
+        await self.redis.set(
+            f"{CONVERSATION_PREFIX}{conversation_id}",
+            json.dumps(conversation)
+        )
+
+        # 3. Call redis zadd
+        await self.redis.zadd(
+            CONVERSATION_LIST_KEY,
+            {conversation_id: datetime.now(UTC).timestamp()}
+        )
